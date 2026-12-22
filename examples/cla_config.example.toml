@@ -1,0 +1,65 @@
+# Example `dtnpm` configuration snippet for `dtnpm-cla-aprs-kiss`
+
+callsign = "N0CALL-10"
+node-id = "dtn://n0call-10/"
+
+# Inbound APRS frames have no cryptographic BPSec signature.
+# BPSec verification policy (`policy = "warn"`, the default) is configured in
+# `<data-dir>/keystore.toml` or via WebUI **Station -> BPSec Security**:
+# `warn` displays unsigned APRS bundles in `/chat` and `/senml` with the unsigned badge,
+# while `strict` drops unsigned APRS-originated bundles at receiving services.
+
+[[clas]]
+name = "aprs0"
+type = "aprs-kiss"
+enabled = true
+aliases = ["2M", "VHF"]
+
+# Direwolf KISS TCP endpoint and KISS port nibble (0..=15)
+kiss-addr = "127.0.0.1:8001"
+kiss-port = 0
+
+# Mandatory amateur radio identification for AX.25 UI transmissions
+callsign = "N0CALL-10"
+
+# Experimental APRS tocall and outbound digipeater path (max 8 hops)
+tocall = "APZDTN"
+tx-path = ["WIDE1-1", "WIDE2-1"]
+
+# Virtual gateway peer registered in Hardy BPA (carries automatic `APRS` alias)
+gateway-eid = "dtn://aprs-gw/"
+
+# Phase 1: Local callsign inbox & explicit outbound destinations
+local-callsigns = ["N0CALL", "N0CALL-10"]
+local-target-eid = "dtn://n0call-10/chat"
+explicit-destinations = ["F4ABC-7", "dtn://k2stat/**"]
+
+# Optional external Rego policy file implementing `package dtn.aprs.ingress`
+# (if omitted, the embedded fail-closed default policy is used)
+# ingress-policy-path = "/etc/dtnpm/aprs_ingress.rego"
+
+# Phase 2: Optional opt-in BPv7 target EID for APRS Weather & Telemetry -> RFC 8428 SenML JSON ingestion
+# (disabled by default; set to e.g. "dtn://n0call-10/senml" to enable)
+# senml-target-eid = "dtn://n0call-10/senml"
+telemetry-meta-max-stations = 256
+telemetry-meta-ttl-secs = 86400
+
+# Non-bypassable Rust anti-amplification ceilings (enforced regardless of Rego policy)
+max-spray-quota = 4
+max-lifetime-secs = 3600
+max-hop-limit = 8
+
+# RF leaky-bucket pacing (bytes/sec and burst ceiling for 1200-baud half-duplex AFSK)
+rate-limit-bytes-per-sec = 120
+burst-capacity-bytes = 256
+
+# Deduplication cache for `(kind, src, dst, msgno, hash)`
+dedup-ttl-secs = 120
+dedup-max-entries = 1024
+
+# Alternative explicit static recipient route to the virtual APRS gateway peer
+# (no blanket wildcard flooding onto 1200-baud RF)
+[[routes]]
+pattern = "dtn://f4abc-7/chat"
+cla = "aprs0"
+next-hop = "dtn://aprs-gw/"
