@@ -290,7 +290,7 @@ impl AprsIngressPolicy {
                 path.display()
             )));
         }
-        let file = std::fs::File::open(path).map_err(|e| {
+        let file = dtnpm_core::secure_fs::open_regular_nofollow(path).map_err(|e| {
             AprsClaError::PolicyCompile(format!(
                 "failed to open Rego policy file '{}': {e}",
                 path.display()
@@ -302,12 +302,6 @@ impl AprsIngressPolicy {
                 path.display()
             ))
         })?;
-        if !meta.is_file() {
-            return Err(AprsClaError::PolicyCompile(format!(
-                "Rego policy path '{}' must be a regular file",
-                path.display()
-            )));
-        }
         let initial_cap = usize::try_from(meta.len())
             .unwrap_or(MAX_POLICY_BYTES)
             .min(MAX_POLICY_BYTES);
@@ -890,6 +884,26 @@ decision := {
         let big_file = tempfile::NamedTempFile::new().expect("big file");
         std::fs::write(big_file.path(), vec![b'a'; MAX_POLICY_BYTES + 1]).expect("write big");
         assert!(AprsIngressPolicy::from_file(big_file.path()).is_err());
+
+        // Symlink and FIFO rejected atomically without blocking on Unix
+        #[cfg(unix)]
+        {
+            let target_file = dir.path().join("valid.rego");
+            std::fs::write(&target_file, EMBEDDED_APRS_INGRESS_REGO).expect("write policy");
+            let link_file = dir.path().join("link.rego");
+            std::os::unix::fs::symlink(&target_file, &link_file).expect("symlink");
+            assert!(AprsIngressPolicy::from_file(&link_file).is_err());
+
+            let fifo_file = dir.path().join("policy.fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo_file)
+                .status()
+                .expect("mkfifo");
+            assert!(status.success());
+            let started = std::time::Instant::now();
+            assert!(AprsIngressPolicy::from_file(&fifo_file).is_err());
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        }
     }
 
     #[test]
