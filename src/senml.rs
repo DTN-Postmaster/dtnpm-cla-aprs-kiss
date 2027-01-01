@@ -346,6 +346,18 @@ impl TelemetryMetaCache {
         self.stations.len()
     }
 
+    /// Returns the configured maximum number of cached stations (`>= 1`).
+    #[must_use]
+    pub const fn max_stations(&self) -> usize {
+        self.max_stations
+    }
+
+    /// Returns the current number of entries in the internal eviction order queue.
+    #[must_use]
+    pub fn queue_len(&self) -> usize {
+        self.order.len()
+    }
+
     /// Returns `true` when no stations are cached.
     #[must_use]
     pub fn is_empty(&self) -> bool {

@@ -125,6 +125,18 @@ impl KissStreamDecoder {
         self.buf.clear();
     }
 
+    /// Returns the number of decoded bytes currently buffered for an in-progress KISS frame.
+    #[must_use]
+    pub fn buffered_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Returns the maximum payload length enforced by this decoder (`1..=MAX_KISS_FRAME_LEN`).
+    #[must_use]
+    pub const fn max_frame_len(&self) -> usize {
+        self.max_frame_len
+    }
+
     /// Feeds arbitrary bytes from a KISS stream and returns all valid completed frames.
     ///
     /// Oversized frames or frames with invalid escape sequences are discarded cleanly

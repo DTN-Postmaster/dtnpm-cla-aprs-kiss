@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use dtnpm_core::backoff::{BackoffConfig, ExponentialBackoff};
+use dtnpm_core::bounded::BoundedVecDeque;
 use dtnpm_core::pacing::LeakyBucket;
 use hardy_bpa::cla::{Acceptance, ClaAddress, ForwardBundleResult, Sink, TransferOutcome};
 use hardy_bpv7::builder::Builder;
@@ -251,7 +252,7 @@ struct RfPacer {
     leaky_bucket: LeakyBucket,
     /// Pending readiness reservation `(ready_at, reserved_byte_len)`.
     bucket_ready: Option<(Instant, usize)>,
-    rf_window: VecDeque<Instant>,
+    rf_window: BoundedVecDeque<Instant>,
 }
 
 impl RfPacer {
@@ -264,7 +265,7 @@ impl RfPacer {
             rf_rate_limit_per_min,
             leaky_bucket: LeakyBucket::new(rate_bytes_per_sec, burst_capacity_bytes),
             bucket_ready: None,
-            rf_window: VecDeque::new(),
+            rf_window: BoundedVecDeque::new(rf_rate_limit_per_min as usize),
         }
     }
 
@@ -273,14 +274,14 @@ impl RfPacer {
     }
 
     fn record_tx(&mut self, at: Instant) {
-        self.rf_window.push_back(at);
+        let _ = self.rf_window.push_back_evicting_oldest(at);
     }
 
     /// Checks per-minute frame cap and shared [`LeakyBucket`]; consumes tokens immediately when ready,
     /// or returns `Some(wake_instant)` without blocking the driver event loop.
     async fn check_and_consume(&mut self, now: Instant, frame_len: usize) -> Option<Instant> {
         let minute = Duration::from_secs(60);
-        while let Some(&oldest) = self.rf_window.front() {
+        while let Some(&oldest) = self.rf_window.iter().next() {
             if now.duration_since(oldest) >= minute {
                 let _ = self.rf_window.pop_front();
             } else {
@@ -288,7 +289,7 @@ impl RfPacer {
             }
         }
         if self.rf_window.len() >= self.rf_rate_limit_per_min as usize
-            && let Some(&oldest) = self.rf_window.front()
+            && let Some(&oldest) = self.rf_window.iter().next()
         {
             return Some(add_duration_saturating(oldest, minute));
         }
@@ -378,8 +379,8 @@ pub(crate) struct Driver {
 
     next_msgno_seq: u32,
     pending_tx: HashMap<(String, String), PendingOutbound>,
-    tx_queue: VecDeque<QueuedTxFrame>,
-    ack_queue: VecDeque<QueuedAck>,
+    tx_queue: BoundedVecDeque<QueuedTxFrame>,
+    ack_queue: BoundedVecDeque<QueuedAck>,
 
     tx_frames: u64,
     rx_frames: u64,
@@ -439,6 +440,8 @@ impl Driver {
             config.burst_capacity_bytes,
         );
 
+        let max_tx_queue = config.max_pending_tx.saturating_mul(2).saturating_add(16);
+
         let reconnect_at = if initial_disabled {
             None
         } else {
@@ -475,8 +478,8 @@ impl Driver {
             rf_pacer,
             next_msgno_seq: 1,
             pending_tx: HashMap::new(),
-            tx_queue: VecDeque::new(),
-            ack_queue: VecDeque::new(),
+            tx_queue: BoundedVecDeque::new(max_tx_queue),
+            ack_queue: BoundedVecDeque::new(MAX_PENDING_ACKS),
             tx_frames: 0,
             rx_frames: 0,
             rx_accepted_bundles: 0,
@@ -912,10 +915,17 @@ impl Driver {
     }
 
     fn max_tx_queue(&self) -> usize {
-        self.config
-            .max_pending_tx
-            .saturating_mul(2)
-            .saturating_add(16)
+        self.tx_queue.capacity()
+    }
+
+    fn remove_pending_key_from_tx_queue(&mut self, key: &(String, String)) {
+        let mut kept = BoundedVecDeque::new(self.tx_queue.capacity());
+        for frame in self.tx_queue.drain(..) {
+            if frame.pending_key.as_ref() != Some(key) {
+                let _ = kept.push_back_or_drop(frame);
+            }
+        }
+        self.tx_queue = kept;
     }
 
     fn enqueue_outbound(
@@ -936,11 +946,13 @@ impl Driver {
         if self.config.tx_retry_delays_secs.is_empty() {
             let msgno = self.allocate_msgno(&addressee);
             let wire_bytes = self.build_kiss_aprs_message(&addressee, &text, Some(&msgno))?;
-            self.tx_queue.push_back(QueuedTxFrame {
+            if !self.tx_queue.push_back_or_drop(QueuedTxFrame {
                 wire_bytes,
                 fire_and_forget_bundle: Some(bundle_id),
                 pending_key: None,
-            });
+            }) {
+                return Ok(ForwardBundleResult::NoNeighbour);
+            }
             return Ok(ForwardBundleResult::Accepted);
         }
 
@@ -956,11 +968,13 @@ impl Driver {
         let wire_bytes = self.build_kiss_aprs_message(&addressee, &text, Some(&msgno))?;
         let key = (addressee.clone(), msgno.clone());
 
-        self.tx_queue.push_back(QueuedTxFrame {
+        if !self.tx_queue.push_back_or_drop(QueuedTxFrame {
             wire_bytes,
             fire_and_forget_bundle: None,
             pending_key: Some(key.clone()),
-        });
+        }) {
+            return Ok(ForwardBundleResult::NoNeighbour);
+        }
         // Retry timer is armed once the initial KISS write succeeds (prevents premature
         // retries while queued behind RF pacing).
         self.pending_tx.insert(
@@ -1015,8 +1029,7 @@ impl Driver {
             };
             if awaiting_final {
                 if let Some(removed) = self.pending_tx.remove(&key) {
-                    self.tx_queue
-                        .retain(|f| f.pending_key.as_ref() != Some(&key));
+                    self.remove_pending_key_from_tx_queue(&key);
                     warn!(
                         addressee = %removed.addressee,
                         msgno = %removed.msgno,
@@ -1067,7 +1080,7 @@ impl Driver {
                         retry = delay_idx + 1,
                         "Scheduling APRS outbound retry"
                     );
-                    self.tx_queue.push_back(QueuedTxFrame {
+                    let _ = self.tx_queue.push_back_or_drop(QueuedTxFrame {
                         wire_bytes,
                         fire_and_forget_bundle: None,
                         pending_key: Some(key.clone()),
@@ -1104,7 +1117,7 @@ impl Driver {
         let mut rate_wake: Option<Instant> = None;
         while !self.tx_queue.is_empty() || !self.ack_queue.is_empty() {
             // Defensively drop any stale queued retry whose pending entry was ACKed/REJed.
-            while let Some(front) = self.tx_queue.front() {
+            while let Some(front) = self.tx_queue.iter().next() {
                 if let Some(ref key) = front.pending_key
                     && !self.pending_tx.contains_key(key)
                 {
@@ -1115,9 +1128,9 @@ impl Driver {
             }
 
             let now = Instant::now();
-            let next_len = if let Some(front) = self.tx_queue.front() {
+            let next_len = if let Some(front) = self.tx_queue.iter().next() {
                 front.wire_bytes.len()
-            } else if let Some(front) = self.ack_queue.front() {
+            } else if let Some(front) = self.ack_queue.iter().next() {
                 front.wire_bytes.len()
             } else {
                 break;
@@ -1343,8 +1356,7 @@ impl Driver {
         if addressee == self.local_callsign_norm
             && let Some(done) = self.pending_tx.remove(&key)
         {
-            self.tx_queue
-                .retain(|f| f.pending_key.as_ref() != Some(&key));
+            self.remove_pending_key_from_tx_queue(&key);
             debug!(
                 from = %src_norm,
                 msgno = %msgno,
@@ -1363,8 +1375,7 @@ impl Driver {
         if addressee == self.local_callsign_norm
             && let Some(rej) = self.pending_tx.remove(&key)
         {
-            self.tx_queue
-                .retain(|f| f.pending_key.as_ref() != Some(&key));
+            self.remove_pending_key_from_tx_queue(&key);
             warn!(
                 from = %src_norm,
                 msgno = %msgno,
@@ -1697,7 +1708,7 @@ impl Driver {
     }
 
     fn enqueue_ack(&mut self, addressee: &str, msgno: &str) {
-        if self.ack_queue.len() >= MAX_PENDING_ACKS {
+        if self.ack_queue.len() >= self.ack_queue.capacity() {
             warn!(
                 addressee = %addressee,
                 msgno = %msgno,
@@ -1707,7 +1718,13 @@ impl Driver {
         }
         match self.build_kiss_aprs_ack(addressee, msgno) {
             Ok(wire_bytes) => {
-                self.ack_queue.push_back(QueuedAck { wire_bytes });
+                if !self.ack_queue.push_back_or_drop(QueuedAck { wire_bytes }) {
+                    warn!(
+                        addressee = %addressee,
+                        msgno = %msgno,
+                        "APRS outbound ACK queue full ({MAX_PENDING_ACKS}); dropping ACK"
+                    );
+                }
             }
             Err(e) => {
                 warn!("Failed to encode APRS ACK frame: {e}");
